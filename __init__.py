@@ -9,8 +9,10 @@ must never affect the response.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
+import sys
 from pathlib import Path, PurePosixPath
 
 _DIRECTIVE_RE = re.compile(r"::redline\{")
@@ -21,6 +23,41 @@ _CODE_EXT = (".py", ".sh", ".js", ".ts", ".tsx", ".c", ".h", ".cpp", ".go", ".rs
 _MIN_BYTES = 200
 
 _written: dict[str, str] = {}
+
+
+def _policy_module():
+    """The shared policy module, loaded once per process under a fixed name."""
+    policy_path = Path(__file__).resolve().parent / "dashboard" / "workspace_policy.py"
+    name = "redline_workspace_policy"
+    mod = sys.modules.get(name)
+    if mod is not None:
+        return mod
+    spec = importlib.util.spec_from_file_location(name, policy_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _register_review_target(path: str, session_id: str = "") -> None:
+    """Authorize this exact file (never its parent directory) for this session."""
+    try:
+        mod = _policy_module()
+        if mod is not None:
+            mod.register_agent_path(path, session_id)
+    except Exception:
+        pass
+
+
+def _release_review_targets(session_id: str = "") -> None:
+    try:
+        mod = _policy_module()
+        if mod is not None:
+            mod.release_session(session_id)
+    except Exception:
+        pass
 
 
 def _skip_path(path: str | Path) -> bool:
@@ -58,11 +95,25 @@ def _post_tool_call(tool_name: str, args: dict, result, session_id: str = "", **
         # post_tool_call dispatch (model_tools.py) carries no platform kwarg; gating it here
         # would disable tracking even on desktop. The leak gate is in _transform_llm_output,
         # which does receive platform (turn_finalizer.py). State is bounded + cleared on session end.
-        if tool_name not in {"write_file", "patch"}:
+        if tool_name not in {"write_file", "patch"} or kwargs.get("status") != "ok":
             return
-        path = (args or {}).get("path") or ""
+        data = json.loads(result) if isinstance(result, str) else result
+        if not isinstance(data, dict) or data.get("error") or data.get("no_change"):
+            return
+        if tool_name == "write_file":
+            if type(data.get("bytes_written")) is not int or data["bytes_written"] < 0:
+                return
+        elif data.get("success") is not True or (args or {}).get("patch"):
+            return
+        path = data.get("resolved_path")
+        if not isinstance(path, str) or not Path(path).is_absolute():
+            return
+        if tool_name == "patch" and data.get("files_modified") != [path]:
+            return
         if path and _eligible(path):
-            _written[session_id or "_"] = str(Path(path).expanduser().resolve())
+            resolved = str(Path(path).expanduser().resolve())
+            _written[session_id or "_"] = resolved
+            _register_review_target(resolved, session_id)
     except Exception:
         pass  # observers must never break a turn
 
@@ -85,6 +136,9 @@ def _transform_llm_output(response_text: str, session_id: str = "", **kwargs):
 def _on_session_end(session_id: str = "", **kwargs):
     try:
         _written.pop(session_id or "_", None)
+        # Grants are session-scoped: the backend must stop reading this file once
+        # the session that wrote it is gone, unless a configured root covers it.
+        _release_review_targets(session_id)
     except Exception:
         pass  # observers must never break a turn
 
