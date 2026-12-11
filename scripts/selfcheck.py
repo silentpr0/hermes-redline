@@ -205,7 +205,7 @@ def main() -> None:
                     assert exc.status_code == 403
                 else:
                     raise AssertionError("expected no access before the hook grants it")
-                module._post_tool_call("write_file", {"path": str(wired)}, None, session_id="session-wired")
+                module._post_tool_call("write_file", {"path": str(wired)}, json.dumps({"bytes_written": wired.stat().st_size, "resolved_path": str(wired)}), session_id="session-wired", status="ok")
                 assert api._resolve(str(wired)) == wired
                 module._on_session_end("session-wired")
                 try:

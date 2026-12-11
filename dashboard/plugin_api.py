@@ -4,11 +4,13 @@ Mounted at /api/plugins/redline/ when the dashboard plugin is discovered.
 Code files are lexed with Pygments (already in the gateway venv) into a flat
 token list the desktop pane renders; any lexer failure degrades to plain text.
 """
+import errno
 import importlib.util
 import json
 import os
 import sys
-import tempfile
+import secrets
+import stat
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
@@ -177,17 +179,18 @@ def _read_sidecar(sc: Path) -> list:
     return items
 
 
-def _write_sidecar(sc: Path, items: list) -> None:
+def _write_sidecar(dir_fd: int, name: str, items: list) -> None:
     payload = json.dumps(items, ensure_ascii=False, indent=2)
     # ponytail: replace is atomic on one filesystem; add locking only if concurrent editors matter.
-    fd, temp_path = tempfile.mkstemp(prefix=f".{sc.name}.", suffix=".tmp", dir=sc.parent, text=True)
+    temp_name = f".{name}.{secrets.token_hex(16)}.tmp"
+    fd = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)
-        os.replace(temp_path, sc)
+        os.replace(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         try:
-            os.unlink(temp_path)
+            os.unlink(temp_name, dir_fd=dir_fd)
         except FileNotFoundError:
             pass
         raise
@@ -209,11 +212,50 @@ def get_annotations(path: str = Query(...)):
 
 @router.post("/annotations")
 def save_annotations(body: dict):
-    p = _resolve(str(body.get("path", "")))
     items = body.get("items")
     if not isinstance(items, list):
         raise HTTPException(400, "items must be a list")
     if len(items) > 200 or len(json.dumps(items)) > 512_000:
         raise HTTPException(413, "too many/too large annotations")
-    _write_sidecar(_sidecar(p), items)
+    # Fail closed where descriptor-relative, no-follow operations are unavailable.
+    if (not all(hasattr(os, flag) for flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))
+            or os.open not in os.supports_dir_fd or os.unlink not in os.supports_dir_fd
+            or os.rename not in os.supports_dir_fd):
+        raise HTTPException(501, "secure sidecar writes are unavailable on this platform")
+    path = str(body.get("path", ""))
+    try:
+        p = Path(os.path.expanduser(path.strip())).resolve(strict=True)
+        if p.suffix.lower() not in (_MD_EXT | set(_CODE_EXT)):
+            raise HTTPException(400, "redline reads Markdown and source files only")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        dir_fd = os.open(p.anchor, flags)
+        try:
+            for part in p.parent.parts[1:]:
+                next_fd = os.open(part, flags, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            source_fd = os.open(p.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            try:
+                source = os.fstat(source_fd)
+                if not stat.S_ISREG(source.st_mode):
+                    raise HTTPException(404, f"not a file: {p}")
+                if source.st_size > MAX_BYTES:
+                    raise HTTPException(413, "file too large for redline")
+                _assert_workspace_access(p)
+                try:
+                    _write_sidecar(dir_fd, _sidecar(p).name, items)
+                except FileNotFoundError as exc:
+                    raise HTTPException(500, "could not save annotations") from exc
+            finally:
+                os.close(source_fd)
+        finally:
+            os.close(dir_fd)
+    except (NotImplementedError, AttributeError) as exc:
+        raise HTTPException(501, "secure sidecar writes are unavailable on this platform") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, f"file not found: {path}") from exc
+    except OSError as exc:
+        if isinstance(exc, (PermissionError, NotADirectoryError)) or exc.errno == errno.ELOOP:
+            raise HTTPException(403, f"cannot securely access file: {path}") from exc
+        raise HTTPException(500, "could not save annotations") from exc
     return {"ok": True, "count": len(items)}
