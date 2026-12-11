@@ -11,9 +11,22 @@ import { loadPlugin } from './load-plugin.mjs'
 
 const plugin = await loadPlugin()
 const { locateQuote, stackPositions, blockMarkerTops, spanFromPoints, spanForAnnotation, washBoxes,
-  markerGlyph, resolutionLine, mergeBoxes, quantise, sameMarks, resolveBlock } = plugin.internals
+  markerGlyph, resolutionLine, mergeBoxes, quantise, sameMarks, resolveBlock, isMissingDocError } = plugin.internals
 
 const collapse = (text) => text.replace(/\s+/g, ' ')
+
+test('recognises only documented missing-file responses', () => {
+  for (const [error, expected] of [
+    [{ status: 404, body: '{"detail":"file not found: /tmp/gone.md"}' }, true],
+    [new Error('404: {"detail":"not a file: /tmp/folder"}'), true],
+    [{ status: 404, body: '{"detail":"route unavailable"}' }, false],
+    [{ status: 404, body: '{"detail":"route unavailable: file not found: /tmp/gone.md"}' }, false],
+    [new Error('404: {"detail":"route unavailable: not a file: /tmp/folder"}'), false],
+    [{ status: 403, body: '{"detail":"file not found: /tmp/gone.md"}' }, false],
+    [{ status: 500, body: '{"detail":"not a file: /tmp/folder"}' }, false],
+    [new Error('network unavailable'), false],
+  ]) assert.equal(isMissingDocError(error), expected)
+})
 
 test('locates the highlighted span inside its paragraph', () => {
   const text = 'The claim covers defrayal, payroll reconciliation and evidence sampling for the period.'

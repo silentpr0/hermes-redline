@@ -23,6 +23,20 @@ const CODE_EXT = ['.py', '.sh', '.js', '.ts', '.tsx', '.c', '.h', '.cpp', '.go',
   '.yaml', '.yml', '.json', '.toml', '.sql']
 const hasExt = (path, extensions) => extensions.some((extension) => path.toLowerCase().endsWith(extension))
 
+function isMissingDocError(error) {
+  const message = String((error && error.message) || '')
+  const body = Number(error && error.status) === 404
+    ? error && error.body
+    : /^(?:Error:\s*)?404:\s*(.*)$/.exec(message)?.[1]
+  if (typeof body !== 'string') return false
+  try {
+    const detail = JSON.parse(body).detail
+    return typeof detail === 'string' && /^(?:file not found|not a file):/.test(detail)
+  } catch {
+    return false
+  }
+}
+
 // Every annotation stores the text it was made on. That quote is located inside the rendered block,
 // painted as a wash behind those words, and the margin marker is placed against it, so a thread
 // visibly belongs to its passage instead of to the paragraph as a whole. Both used to render at one
@@ -659,7 +673,7 @@ function RedlinePane({ ctx, file, targetSessionId }) {
         children: docQ.isPending && active
           ? jsx('div', { className: 'rl-empty', children: 'loading…' })
           : docQ.isError
-            ? jsx('div', { className: 'rl-empty', children: `could not read ${active} — check the path (the redline backend must be active)` })
+            ? jsx('div', { className: 'rl-empty', children: isMissingDocError(docQ.error) ? 'this file no longer exists — it may have been deleted, renamed, or moved' : `could not read ${active} — check the path (the redline backend must be active)` })
             : blocks.map((b, i) => {
               const blockItems = items.filter((a) => (marks[a.id] ? marks[a.id].block : a.block) === i)
               const tops = blockMarkerTops(blockItems, marks)
@@ -752,7 +766,7 @@ function Chip() {
  */
 export const internals = {
   locateQuote, spanFromPoints, spanForAnnotation, resolveBlock, stackPositions, mergeBoxes, quantise, sameMarks,
-  washBoxes, markerGlyph, resolutionLine, blockMarkerTops, textNodesOf, selectionSpan, rangeIn, submitToTarget,
+  washBoxes, markerGlyph, resolutionLine, blockMarkerTops, textNodesOf, selectionSpan, rangeIn, submitToTarget, isMissingDocError,
 }
 
 export default {
