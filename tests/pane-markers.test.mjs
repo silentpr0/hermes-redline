@@ -38,10 +38,11 @@ async function mount(items) {
   })
 
   const directive = registered.find((entry) => entry.id === 'directive')
-  const card = directive.data.render({ attrs: { file: FILE } })
+  const card = directive.data.render({ attrs: { file: FILE }, sessionId: 'test-session' })
   const [open] = find(card, (node) => node.type === sdk.Button)
   open.props.onClick() // "Review in Redline" opens the pane
-  const pane = sdk.host.workspaces.at(-1).render()
+  const root = sdk.host.workspace.render()
+  const pane = root.type(root.props)
 
   return () => {
     react.__beginRender()
