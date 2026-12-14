@@ -455,7 +455,7 @@ function Card({ a, draftText, onDraftText, onSaveDraft, onSend, onCancelDraft, o
       jsxs('div', { className: 'rl-kind', children: [jsx(KindIcon, { kind: a.kind }), k.label] }),
       jsx('div', { className: 'rl-quote', children: a.quote }),
       jsx(Textarea, {
-        autoFocus: true, rows: 3, placeholder: 'Your comment, question, or request…',
+        rows: 3, placeholder: 'Your comment, question, or request…',
         value: draftText, onChange: (e) => onDraftText(e.target.value),
       }),
       jsxs('div', { className: 'rl-foot', children: [
@@ -487,30 +487,45 @@ function Card({ a, draftText, onDraftText, onSaveDraft, onSend, onCancelDraft, o
   ] })
 }
 
-function RedlinePane({ ctx, file, targetSessionId }) {
-  const [path, setPath] = useState(file || '')
-  const [active, setActive] = useState(file || '')
-  const [draftText, setDraftText] = useState('')
+function RedlinePane({ ctx, view, isCurrent, openFile }) {
+  const { file: active, chat, review, queryScope } = view
+  const [path, setPath] = useState(active)
   const [pill, setPill] = useState(null)
-  const [shown, setShown] = useState(null)
+  const [shown, setShown] = useState(review.shown)
+  const local = useValue(review.drafts)
+  const select = (id) => {
+    if (!isCurrent()) return
+    review.shown = id
+    setShown(id)
+  }
+  const updateDraft = (id, draft) => {
+    const next = new Map(review.drafts.get())
+    if (draft) next.set(id, draft)
+    else next.delete(id)
+    review.drafts.set(next)
+  }
   const [marks, setMarks] = useState({})
   const measureRef = useRef(null)
   const docRef = useRef(null)
   const mainRef = useRef(null)
 
+  const read = (route) => {
+    if (!isCurrent()) throw new Error('Redline review is no longer visible')
+    return ctx.rest(`${route}?path=${encodeURIComponent(active)}`)
+  }
+  const annKey = ['redline:ann', ...queryScope]
   const docQ = useQuery({
-    queryKey: ['redline:doc', active],
-    queryFn: () => ctx.rest(`/doc?path=${encodeURIComponent(active)}`),
-    enabled: !!active, retry: false, refetchInterval: 3000, // ponytail: 3-second polling; upgrade to SSE if latency matters
+    queryKey: ['redline:doc', ...queryScope], queryFn: () => read('/doc'),
+    gcTime: 0, retry: false, refetchInterval: 3000,
   })
   const annQ = useQuery({
-    queryKey: ['redline:ann', active],
-    queryFn: () => ctx.rest(`/annotations?path=${encodeURIComponent(active)}`),
-    enabled: !!active, retry: false, refetchInterval: 3000,
+    queryKey: annKey, queryFn: () => read('/annotations'),
+    gcTime: 0, retry: false, refetchInterval: 3000,
   })
 
-  const items = (annQ.data && annQ.data.items) || []
-  const open = items.filter((a) => a.status === 'open')
+  const saved = annQ.data?.items ?? []
+  const items = [...saved.filter((a) => !local.has(a.id)), ...local.values()]
+  const open = saved.filter((a) => a.status === 'open' && !a.draft && !local.has(a.id))
   useEffect(() => {
     $openCount.set(open.length)
     return () => $openCount.set(0)
@@ -522,8 +537,6 @@ function RedlinePane({ ctx, file, targetSessionId }) {
   const blocks = !active || !docQ.data ? [] : (isCode
     ? docQ.data.content.split('\n')
     : docQ.data.content.split(/\n[ \t]*\n/))
-
-  useEffect(() => { if (file) { setActive(file); setPath(file) } }, [file])
 
   // Threads are anchored to the rendered text, because the pane renders Markdown: the stored quote has
   // to be located in the DOM, not in the source. Measured after each render (the pane polls every 3s,
@@ -569,22 +582,36 @@ function RedlinePane({ ctx, file, targetSessionId }) {
     return () => window.removeEventListener('resize', remeasure)
   }, [])
 
-  const save = (next) => {
-    ctx.rest('/annotations', { method: 'POST', body: { path: active, items: next } })
-      .then(() => {
-        queryClient.setQueryData(['redline:ann', active], { items: next }) // Update the cache so the annotation appears immediately.
-        host.notify({ kind: 'info', message: `redline: saved ${next.length} annotations` })
-      })
-      .catch(() => host.notifyError('redline backend unavailable — enable the redline plugin (Capabilities → Plugins) and restart the gateway'))
+  const canSave = () => isCurrent() && annQ.data && !annQ.isError && !review.saving
+  const save = async (next) => {
+    if (!canSave()) return false
+    review.saving = true
+    try {
+      await ctx.rest('/annotations', { method: 'POST', body: { path: active, items: next } })
+      if (isCurrent()) queryClient.setQueryData(annKey, { items: next })
+      // Another chat may already be reviewing the same sidecar.
+      void queryClient.invalidateQueries({ queryKey: annKey.slice(0, 4) })
+      return true
+    } catch (error) {
+      host.notifyError(error, 'Redline could not save annotations; any draft was kept')
+      return false
+    } finally {
+      review.saving = false
+    }
   }
 
-  const addDraft = (id, note) => {
-    const a = items.find((x) => x.id === id)
-    if (!a) return
-    save([...items.filter((x) => x.id !== id), { ...a, note: note.trim(), draft: undefined, status: 'open' }])
-    setDraftText('')
+  const saveDraft = async (a, next) => {
+    const before = review.drafts.get().get(a.id)
+    if (await save(next) && review.drafts.get().get(a.id) === before) {
+      updateDraft(a.id, null)
+    }
   }
-  const toggle = (id) => save(items.map((a) => {
+  const addDraft = (id, note) => {
+    const a = review.drafts.get().get(id) ?? saved.find((x) => x.id === id)
+    if (!a?.draft || note !== a.note || !note.trim()) return
+    return saveDraft(a, [...saved.filter((x) => x.id !== id), { ...a, note: note.trim(), draft: undefined, status: 'open' }])
+  }
+  const toggle = (id) => save(saved.map((a) => {
     if (a.id !== id) return a
     // Resolving here is the reviewer closing a thread; the agent's action line is separate, so record
     // who closed it and clear the record if it is reopened.
@@ -592,9 +619,10 @@ function RedlinePane({ ctx, file, targetSessionId }) {
       ? { ...a, status: 'open', closed_by: undefined }
       : { ...a, status: 'resolved', closed_by: 'reviewer' }
   }))
-  const remove = (id) => save(items.filter((a) => a.id !== id))
+  const remove = (id) => save(saved.filter((a) => a.id !== id))
 
   const onMouseUp = () => {
+    if (!isCurrent()) return
     const sel = window.getSelection()
     const picked = sel ? sel.toString().trim() : ''
     if (!picked || !sel.rangeCount || !mainRef.current || !docRef.current) { setPill(null); return }
@@ -620,40 +648,29 @@ function RedlinePane({ ctx, file, targetSessionId }) {
     })
   }
   const openKind = (kind) => {
-    if (!pill) return
-    const id = `a${Date.now()}`
+    if (!isCurrent() || !pill) return
+    const id = `a${crypto.randomUUID()}`
     const line = isCode ? pill.block + 1 : undefined
-    save([...items, { id, kind, block: pill.block, quote: pill.quote, start: pill.start, end: pill.end, note: '', status: 'open', draft: true, line }])
-    setShown(id)
-    setDraftText('')
+    updateDraft(id, { id, kind, block: pill.block, quote: pill.quote, start: pill.start, end: pill.end, note: '', status: 'open', draft: true, line })
+    select(id)
     setPill(null)
     window.getSelection().removeAllRanges()
   }
 
   const sendBatch = () => {
-    if (!open.length) return
-    if (!submitToTarget(targetSessionId, buildBatchMessage(active, open))) return
-    save(items.map((a) => (a.status === 'open' ? { ...a, status: 'sent' } : a)))
-    host.notify({ kind: 'info', message: `redline: ${open.length} annotations sent to Hermes` })
+    if (!canSave() || !open.length || !submitToTarget(chat.target, buildBatchMessage(active, open))) return
+    return save(saved.map((a) => (open.includes(a) ? { ...a, status: 'sent' } : a)))
   }
   const sendOne = (id, note) => {
-    const a = items.find((x) => x.id === id)
-    if (!a) return
-    if (!submitToTarget(targetSessionId, buildBatchMessage(active, [{ ...a, note: note.trim(), draft: undefined }]))) return
-    save(items.map((x) => (x.id === id ? { ...x, note: note.trim(), draft: undefined, status: 'sent' } : x)))
-    setShown(null)
-    setDraftText('')
-    host.notify({ kind: 'info', message: 'redline: annotation sent to Hermes' })
+    const a = review.drafts.get().get(id) ?? saved.find((x) => x.id === id)
+    if (!canSave() || !a || a.status !== 'open' || note !== a.note || !note.trim()) return
+    const sent = { ...a, note: note.trim(), draft: undefined, status: 'sent' }
+    if (!submitToTarget(chat.target, buildBatchMessage(active, [sent]))) return
+    return saveDraft(a, [...saved.filter((x) => x.id !== id), sent])
   }
 
-  const load = () => {
-    const p = path.trim()
-    if (!p) return
-    setActive(p)
-    const recent = (ctx.storage.get('recent') || []).filter((x) => x !== p)
-    ctx.storage.set('recent', [p, ...recent].slice(0, 6))
-  }
-  const recent = ctx.storage.get('recent') || []
+  const load = () => openFile(path.trim())
+  const recent = chat.recent
 
   return jsxs('div', { className: 'rl-root', children: [
     jsxs('div', { className: 'rl-head', children: [
@@ -661,7 +678,7 @@ function RedlinePane({ ctx, file, targetSessionId }) {
       active ? jsx('span', { className: 'rl-path', title: active, children: active }) : null,
       jsx(Input, { value: path, placeholder: 'File path (Markdown or code)', className: 'w-64', onChange: (e) => setPath(e.target.value), onKeyDown: (e) => { if (e.key === 'Enter') load() } }),
       jsx(Button, { size: 'sm', variant: 'outline', onClick: load, children: 'open' }),
-      recent.length ? jsx('span', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' }, children: recent.map((r) => jsx(Button, { size: 'sm', variant: 'ghost', className: 'rl-chip', onClick: () => { setActive(r); setPath(r) } }, r.split('/').pop())) }) : null,
+      recent.length ? jsx('span', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' }, children: recent.map((r) => jsx(Button, { size: 'sm', variant: 'ghost', className: 'rl-chip', onClick: () => openFile(r), children: r.split('/').pop() }, r)) }) : null,
       jsx('span', { style: { marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center' }, children: [
         open.length ? jsx(Badge, { variant: 'outline', children: `${open.length} open` }) : null,
         jsx(Button, { size: 'sm', disabled: !open.length, onClick: sendBatch, children: `Send ${open.length || ''} to Hermes` }),
@@ -701,7 +718,7 @@ function RedlinePane({ ctx, file, targetSessionId }) {
                     type: 'button', className: `rl-marker${a.status === 'resolved' ? ' done' : ''}`,
                     style: { '--rl-line': `var(${k.var})`, '--rl-soft': `var(${k.var}-soft)`, top: row ? row.top : MARKER_TOP },
                     title: a.quote || a.note || k.label,
-                    onClick: () => setShown(shown === a.id ? null : a.id),
+                    onClick: () => select(shown === a.id ? null : a.id),
                     children: markerGlyph(a),
                   }, a.id)
                 }),
@@ -713,17 +730,22 @@ function RedlinePane({ ctx, file, targetSessionId }) {
         if (!a) return null
         const block = marks[a.id] ? marks[a.id].block : a.block
         const blockEl = docRef.current && docRef.current.querySelector(`[data-rl-block="${block}"]`)
-        if (!blockEl || !mainRef.current) return null
-        const bb = blockEl.getBoundingClientRect(), mb = mainRef.current.getBoundingClientRect()
+        const bb = blockEl?.getBoundingClientRect(), mb = mainRef.current?.getBoundingClientRect()
         const row = blockMarkerTops(
           items.filter((x) => (marks[x.id] ? marks[x.id].block : x.block) === block), marks,
         ).find((marker) => marker.id === a.id)
-        const top = clampToPane(bb.top - mb.top + (row ? row.top : MARKER_TOP), mb.height)
+        const top = bb && mb ? clampToPane(bb.top - mb.top + (row ? row.top : MARKER_TOP), mb.height) : 4
         return jsx('div', { style: { position: 'absolute', top, left: '50%', width: 'min(300px, 86%)', transform: 'translateX(-50%)', zIndex: 20 }, children: jsx(Card, {
-          a, draftText, onDraftText: setDraftText, onSaveDraft: addDraft, onSend: sendOne,
-          onCancelDraft: () => { save(items.filter((x) => x.id !== a.id)); setShown(null) },
-          onToggle: toggle, onRemove: () => { remove(a.id); setShown(null) },
-          onClose: () => setShown(null),
+          a, draftText: a.note, onSaveDraft: addDraft, onSend: sendOne,
+          onDraftText: (note) => { if (isCurrent()) updateDraft(a.id, { ...a, note }) },
+          onCancelDraft: async () => {
+            if (!isCurrent() || review.saving) return
+            if (saved.some((x) => x.id === a.id && x.draft)) {
+              await saveDraft(a, saved.filter((x) => x.id !== a.id))
+            } else updateDraft(a.id, null)
+          },
+          onToggle: toggle, onRemove: () => { remove(a.id); select(null) },
+          onClose: () => select(null),
         }) })
       })() : null,
       pill ? jsxs('div', { className: 'rl-pill', style: { left: pill.x, top: pill.y }, children: [
@@ -738,8 +760,12 @@ function RedlinePane({ ctx, file, targetSessionId }) {
   ] })
 }
 
+function isChatId(id) {
+  return typeof id === 'string' && Boolean(id) && id === id.trim() && id !== 'new' && id !== 'active'
+}
+
 function submitToTarget(targetSessionId, message) {
-  if (!targetSessionId) {
+  if (!isChatId(targetSessionId)) {
     host.notifyError('redline: this pane is detached; reopen it from a Redline card in the target chat')
     return false
   }
@@ -769,6 +795,107 @@ export const internals = {
   washBoxes, markerGlyph, resolutionLine, blockMarkerTops, textNodesOf, selectionSpan, rangeIn, submitToTarget, isMissingDocError,
 }
 
+const PANE_ID = 'plugin-workspace:redline'
+let viewNumber = 0
+
+function followChat(ctx) {
+  const { focusedStoredSessionId: stored, focusedSessionId: runtime, focusedSessionOwner: owner,
+    connectionId, profile, gatewayProfile } = host.state
+  const visible = host.paneVisibility?.(PANE_ID)
+  const $view = atom(null)
+  const chats = new Map()
+  let closeWorkspace
+  let disposed = false
+  let scheduled = false
+
+  function focused() {
+    if (!stored || !runtime || !owner || !visible) return null
+    const route = owner.get()
+    const storedId = stored.get()
+    const id = storedId || runtime.get()
+    if (!isChatId(id) || !route?.connectionId || !route.profile) return null
+    // Older Desktop routes plugin REST through the ambient backend, not the focused owner.
+    if (!gatewayProfile && (route.connectionId !== connectionId?.get() || route.profile !== profile?.get())) return null
+    const scope = [route.connectionId, route.profile]
+    return { id, scope, key: JSON.stringify([...scope, storedId ? 'stored' : 'runtime', id]) }
+  }
+
+  const isCurrent = (view) => !disposed && $view.get() === view && visible.get() && focused()?.key === view.chat.key
+
+  function ReviewWorkspace() {
+    const view = useValue($view)
+    const showing = useValue(visible)
+    return view && showing && isCurrent(view) ? jsx(RedlinePane, {
+      ctx, view, isCurrent: () => isCurrent(view),
+      openFile: (file) => { if (file && isCurrent(view)) openFile(view.chat, file) },
+    }, view.queryScope.at(-1)) : null
+  }
+
+  function hide() {
+    const close = closeWorkspace
+    closeWorkspace = undefined
+    $view.set(null)
+    close?.()
+  }
+
+  function sync() {
+    if (disposed) return
+    const chat = chats.get(focused()?.key)
+    if (!chat?.file) { hide(); return }
+    const previous = $view.get()
+    if (previous?.chat !== chat || previous.file !== chat.file) {
+      $view.set({ chat, file: chat.file, review: chat.reviews.get(chat.file),
+        queryScope: [...chat.scope, chat.file, chat.key, ++viewNumber] })
+    }
+    if (!closeWorkspace) {
+      closeWorkspace = host.openWorkspace('redline', {
+        title: 'redline', dock: { pane: 'workspace', pos: 'right' }, minWidth: '420px',
+        render: () => jsx(ReviewWorkspace, {}),
+        onClose: () => {
+          if (!closeWorkspace) return // Programmatic hide: preserve the chat's last file.
+          closeWorkspace = undefined
+          const view = $view.get()
+          if (view) view.chat.file = null
+          $view.set(null)
+        },
+      })
+    }
+  }
+
+  const schedule = () => {
+    if (scheduled) return
+    scheduled = true
+    // Focus IDs and ownership can notify separately; reconcile after the layout/store update.
+    queueMicrotask(() => { scheduled = false; sync() })
+  }
+  const stops = [stored, runtime, owner, ...(gatewayProfile ? [] : [connectionId, profile])]
+    .filter(Boolean).map((state) => state.listen(schedule))
+  ctx.onDispose(() => { disposed = true; stops.forEach((stop) => stop()); hide() })
+
+  function openFile(chat, file) {
+    chat.file = file
+    chat.recent = [file, ...chat.recent.filter((path) => path !== file)].slice(0, 6)
+    if (!chat.reviews.has(file)) chat.reviews.set(file, { drafts: atom(new Map()), shown: null })
+    sync()
+  }
+
+  return (file, sessionId) => {
+    const target = focused()
+    if (!target || sessionId !== target.id || typeof host.openWorkspace !== 'function') {
+      host.notifyError('Redline: focus the chat containing this card before opening the review')
+      return
+    }
+    let chat = chats.get(target.key)
+    if (!chat) {
+      chat = { key: target.key, scope: target.scope, target: sessionId, reviews: new Map(), recent: [] }
+      chats.set(chat.key, chat)
+    }
+    const alreadyOpen = Boolean(closeWorkspace)
+    openFile(chat, file)
+    if (alreadyOpen) host.revealPane?.(PANE_ID)
+  }
+}
+
 export default {
   id: 'redline',
   name: 'Redline',
@@ -777,6 +904,7 @@ export default {
     style.textContent = CSS
     document.head.appendChild(style)
     ctx.onDispose(() => style.remove())
+    const reviewCard = followChat(ctx)
 
     ctx.registerMany([
       { id: 'chip', area: STATUSBAR_AREAS.right, order: 130, render: () => jsx(Chip, {}) },
@@ -794,12 +922,7 @@ export default {
                 jsx('div', { className: 'rl-note', children: file }),
                 jsx('div', { className: 'rl-foot', children: jsx(Button, {
                   size: 'sm',
-                  onClick: () => host.openWorkspace('redline', {
-                    title: 'redline',
-                    dock: { pane: 'workspace', pos: 'right' },
-                    minWidth: '420px',
-                    render: () => jsx(RedlinePane, { ctx, file, targetSessionId: sessionId }, `${file}:${sessionId || ''}`),
-                  }),
+                  onClick: () => reviewCard(file, sessionId),
                   children: 'Review in Redline',
                 }) }),
               ],

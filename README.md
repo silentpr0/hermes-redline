@@ -61,27 +61,14 @@ Three pieces, no core patches — everything through the Desktop plugin SDK:
 
 Agent-side hooks remember eligible Markdown/source files written via `write_file` or `patch` and append the card directive automatically at the end of the response. The agent side is otherwise just a message format: a batch arrives as `⁂ redline — review of <path> (N notes):` with numbered `selection:` entries; code selections include `L<n>:` line anchors, which any Hermes agent can act on.
 
-## Workspace roots (gateway host)
+## 0.3.2 compatibility
 
-The backend allows access through **workspace roots** and exact-file grants on the gateway machine:
-
-1. **`REDLINE_WORKSPACE_ROOTS`** — comma- or `PATH`-separated absolute directories you configure explicitly.
-2. **Hermes workspace env** (when set by the gateway): `HERMES_WORKSPACE`, `HERMES_AGENT_CWD`, `HERMES_PROJECT_ROOT`, or `WORKSPACE`.
-3. **Agent-written files** — successful `write_file` and supported `patch` operations can grant access to **that exact file** and its `<file><ext>.redline.json` sidecar. V4A patches do not auto-grant access. Grants are visible across active sessions on the same trusted gateway, not isolated by session. When the originating session ends, its grant is revoked; access remains only if another grant or a configured root covers the file. Writing `Desktop/project/report.md` never grants access to `Desktop/project/unrelated.md`.
-4. **Gateway `cwd`** — included only when no explicit/Hermes roots are configured, or when `REDLINE_INCLUDE_GATEWAY_CWD=1`.
-
-If none of the above apply to a path, set `REDLINE_WORKSPACE_ROOTS` (for example to your project checkout on remote gateways).
-
-**`plugins.isolation: host`:** the hook that records agent-written files and the dashboard API then run in different processes, so an in-memory grant cannot cross that boundary. In that mode the backend relies on the configured/Hermes roots (items 1, 2 and 4); the agent-written-file path only works with `plugins.isolation: in_process` (the default).
-
-Paths under `HERMES_HOME` (from `HERMES_HOME` or `~/.hermes`) and well-known sensitive filenames (for example `auth.json`, `.env`, private keys) are blocked unless you explicitly opt in with `REDLINE_ALLOW_HERMES_HOME=1` or `REDLINE_ALLOW_SENSITIVE_PATHS=1`.
-
-Sidecar writes open the resolved directory without following symlinks, validate the source through that directory, authorize its resolved path, and create and replace the sidecar relative to the same open directory. The guarantee is **directory identity**, not ongoing path containment: if the open directory is moved after validation, the write still targets that directory. This does not make reads or the rest of Redline a sandbox. A user reported a successful functional test on Linux Desktop. Windows and macOS have not been validated. If the required descriptor-relative and no-follow primitives are unavailable, Redline denies sidecar writes rather than falling back to path-based writes.
+0.3.2 restores the 0.3.0 file access and adjacent sidecar behavior. In 0.3.1, the workspace policy could make an existing file unavailable to Redline, and platform-specific sidecar writes could prevent saving annotations. Existing sidecars work again without migration or workspace configuration. If a file is genuinely missing, the pane still shows the missing-file state instead of a persistent loading state (#12).
 
 ## Disclosure
 
-- Reads local `.md`/`.markdown` or supported source files allowed by workspace roots or exact-file grants (max 1 MB per file) and writes only the sidecar beside them. Reviewed paths and sidecars live on the gateway host, not the Desktop client machine (relevant when using a remote gateway). It is a local review tool, not a sandboxed document service.
-- No network calls beyond the local Hermes gateway. No credentials touched. No telemetry.
+- Redline is for trusted users on a trusted gateway, not a sandbox or a shared document service. Without workspace scoping, it can read any supported Markdown or source/config file (up to 1 MB) that the gateway account can read, including outside your project. Annotation saves write the adjacent `.redline.json` sidecar where the gateway account can write; they do not edit the source document. Both paths are on the gateway host, not the Desktop client. Do not enable Redline on gateways shared with untrusted users.
+- No network calls beyond the Hermes gateway. No telemetry.
 - The pane polls the backend every 3 s while open so agent edits show up live.
 - The `transform_llm_output` hook modifies the final agent response by appending a `::redline{file="..."}` directive after an eligible Markdown or source file is delivered. Hermes renders that trailing directive as the review card, using the same directive mechanism as core previews.
 
